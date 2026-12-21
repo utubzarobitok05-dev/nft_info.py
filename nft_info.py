@@ -3,6 +3,7 @@ pip install aiogram aiohttp beautifulsoup4
 """
 import asyncio
 import html
+import os
 import re
 import unicodedata
 
@@ -94,7 +95,7 @@ async def nft_link(message: Message, slugs: list[str]):
 async def main():
     dp = Dispatcher()
     dp.include_router(router)
-    await dp.start_polling(Bot("ТВІЙ_ТОКЕН"))
+    await dp.start_polling(Bot(os.environ["BOT_TOKEN"]))
 
 
 if __name__ == "__main__":
