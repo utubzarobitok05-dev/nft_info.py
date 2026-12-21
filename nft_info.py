@@ -1,0 +1,101 @@
+"""Посилання на NFT-подарунок -> власник, профіль і всі дані зі сторінки.
+pip install aiogram aiohttp beautifulsoup4
+"""
+import asyncio
+import html
+import re
+import unicodedata
+
+import aiohttp
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.types import LinkPreviewOptions, Message
+from bs4 import BeautifulSoup
+
+router = Router()
+LINK_RE = re.compile(r"(?:t\.me|telegram\.me)/nft/([A-Za-z0-9]+-\d+)")
+USER_RE = re.compile(r"https://t\.me/([A-Za-z0-9_]{4,32})/?")
+
+
+def extract_slugs(message: Message) -> list[str]:
+    text = message.text or message.caption or ""
+    entities = message.entities or message.caption_entities or []
+    text += " " + " ".join(e.url for e in entities if e.url)  # сховані посилання
+    return list(dict.fromkeys(LINK_RE.findall(text)))[:5]
+
+
+def safe_name(name: str) -> str:
+    """Прибирає невидимі й керуючі символи, обрізає та екранує HTML."""
+    clean = "".join(c for c in name if unicodedata.category(c)[0] != "C")
+    clean = " ".join(clean.split())[:64]
+    return html.escape(clean or "Без імені")
+
+
+def parse_page(page: str) -> dict | None:
+    table = BeautifulSoup(page, "html.parser").select_one("table.tgme_gift_table")
+    if not table:
+        return None
+    data = {"fields": [], "owner": None, "profile": None}
+    for row in table.select("tr"):
+        th, td = row.find("th"), row.find("td")
+        if not th or not td:
+            continue
+        key = th.get_text(strip=True)
+        value = " ".join(td.get_text(" ", strip=True).split())
+        if key == "Owner":
+            data["owner"] = value
+            a = td.find("a", href=True)
+            if a and USER_RE.fullmatch(a["href"]):
+                data["profile"] = a["href"].rstrip("/")
+        else:
+            data["fields"].append((key, value))
+    return data
+
+
+def format_reply(slug: str, data: dict) -> str:
+    title, number = slug.rsplit("-", 1)
+    lines = [f'🎁 <a href="https://t.me/nft/{slug}">{title} #{number}</a>']
+    if data["owner"]:
+        lines.append(f"👤 Власник: <b>{safe_name(data['owner'])}</b>")
+    else:
+        lines.append("👤 Власник: не вказаний")
+    if data["profile"]:
+        user = data["profile"].rsplit("/", 1)[1]
+        lines.append(f'🔗 Профіль: <a href="{data["profile"]}">@{user}</a>')
+    else:
+        lines.append("🔒 Публічного посилання на профіль немає")
+    for key, value in data["fields"]:
+        lines.append(f"• {html.escape(key)}: {html.escape(value)}")
+    return "\n".join(lines)
+
+
+async def lookup(session: aiohttp.ClientSession, slug: str) -> str:
+    try:
+        async with session.get(f"https://t.me/nft/{slug}") as r:
+            if r.status == 429:
+                return f"⏳ {slug}: Telegram обмежив запити, спробуй пізніше"
+            r.raise_for_status()
+            data = parse_page(await r.text())
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return f"⚠️ {slug}: не вдалося завантажити сторінку"
+    return format_reply(slug, data) if data else f"❌ {slug}: NFT не знайдено"
+
+
+@router.message(F.func(extract_slugs).as_("slugs"))
+async def nft_link(message: Message, slugs: list[str]):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
+        for slug in slugs:
+            await message.answer(
+                await lookup(s, slug),
+                parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+
+
+async def main():
+    dp = Dispatcher()
+    dp.include_router(router)
+    await dp.start_polling(Bot("ТВІЙ_ТОКЕН"))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
