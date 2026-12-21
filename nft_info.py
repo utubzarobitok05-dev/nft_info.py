@@ -3,6 +3,7 @@ pip install aiogram aiohttp beautifulsoup4
 """
 import asyncio
 import html
+import logging
 import os
 import re
 import unicodedata
@@ -14,7 +15,10 @@ from bs4 import BeautifulSoup
 
 router = Router()
 LINK_RE = re.compile(r"(?:t\.me|telegram\.me)/nft/([A-Za-z0-9]+-\d+)")
-USER_RE = re.compile(r"https://t\.me/([A-Za-z0-9_]{4,32})/?")
+USER_RE = re.compile(
+    r"(?:(?:https?:)?//(?:t\.me|telegram\.me)/|tg://resolve\?domain=)"
+    r"([A-Za-z0-9_]{4,32})/?(?:\?.*)?"
+)
 
 
 def extract_slugs(message: Message) -> list[str]:
@@ -44,9 +48,13 @@ def parse_page(page: str) -> dict | None:
         value = " ".join(td.get_text(" ", strip=True).split())
         if key == "Owner":
             data["owner"] = value
-            a = td.find("a", href=True)
-            if a and USER_RE.fullmatch(a["href"]):
-                data["profile"] = a["href"].rstrip("/")
+            for a in td.find_all("a", href=True):
+                match = USER_RE.fullmatch(a["href"])
+                if match:
+                    data["profile"] = f"https://t.me/{match[1]}"
+                    break
+            else:  # видно в логах, що саме віддав Telegram
+                logging.info("Немає профілю, комірка Owner: %s", td)
         else:
             data["fields"].append((key, value))
     return data
@@ -93,6 +101,7 @@ async def nft_link(message: Message, slugs: list[str]):
 
 
 async def main():
+    logging.basicConfig(level=logging.INFO)
     dp = Dispatcher()
     dp.include_router(router)
     await dp.start_polling(Bot(os.environ["BOT_TOKEN"]))
