@@ -13,11 +13,15 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.types import LinkPreviewOptions, Message
 from bs4 import BeautifulSoup
 from telethon import TelegramClient, functions
+from telethon.tl.types import User
 from telethon.sessions import StringSession
 
 router = Router()
 tg: TelegramClient | None = None  # акаунт для запитів до API Telegram
 LINK_RE = re.compile(r"(?:t\.me|telegram\.me)/nft/([A-Za-z0-9]+-\d+)")
+PROFILE_MSG_RE = re.compile(
+    r"^\s*(?:@|(?:https?://)?(?:t\.me|telegram\.me)/)([A-Za-z0-9_]{4,32})/?\s*$"
+)
 USER_RE = re.compile(
     r"(?:(?:https?:)?//(?:t\.me|telegram\.me)/|tg://resolve\?domain=)"
     r"([A-Za-z0-9_]{4,32})/?(?:\?.*)?"
@@ -100,6 +104,76 @@ async def api_profile(slug: str) -> str | None:
     return None
 
 
+def _model_name(gift) -> str:
+    for a in gift.attributes:
+        if type(a).__name__ == "StarGiftAttributeModel":
+            return a.name
+    return ""
+
+
+async def collection_floor(gift_id: int) -> float | None:
+    """Найнижча ціна колекції на офіційному маркеті Telegram, у TON."""
+    try:
+        res = await tg(functions.payments.GetResaleStarGiftsRequest(
+            gift_id=gift_id, offset="", limit=1, sort_by_price=True))
+        if not res.gifts:
+            return None
+        for amount in getattr(res.gifts[0], "resell_amount", None) or []:
+            if type(amount).__name__ == "StarsTonAmount":
+                return amount.amount / 1e9
+    except Exception:
+        logging.exception("floor для %s", gift_id)
+    return None
+
+
+async def ton_usd(session: aiohttp.ClientSession) -> float | None:
+    try:
+        async with session.get(
+            "https://api.coingecko.com/api/v3/simple/price",
+            params={"ids": "the-open-network", "vs_currencies": "usd"},
+        ) as r:
+            return (await r.json())["the-open-network"]["usd"]
+    except Exception:
+        return None
+
+
+async def public_gifts(user: User) -> list:
+    """Унікальні NFT, які власник сам показує на профілі."""
+    gifts, offset = [], ""
+    for _ in range(10):
+        res = await tg(functions.payments.GetSavedStarGiftsRequest(
+            peer=user, offset=offset, limit=100))
+        gifts += [sg.gift for sg in res.gifts if getattr(sg.gift, "slug", None)]
+        offset = res.next_offset
+        if not offset:
+            break
+    return gifts
+
+
+def format_portfolio(user, gifts: list, floors: dict, rate: float | None) -> str:
+    name = safe_name(" ".join(filter(None, [user.first_name, user.last_name])))
+    head = f'<a href="tg://user?id={user.id}">{name}</a> має {len(gifts)} публічних NFT'
+    known = [floors[g.gift_id] for g in gifts if floors.get(g.gift_id)]
+    lines = [head, ""]
+    if known:
+        total = sum(known)
+        usd = f" ≈ {total * rate:,.1f} $" if rate else ""
+        lines.append(f"Floor (сума): {total:,.1f} TON{usd}")
+        lines.append(f"Floor (середній): {total / len(known):,.1f} TON")
+        lines.append("")
+    rows = []
+    for g in gifts[:40]:
+        floor = floors.get(g.gift_id)
+        price = f": {floor:,.1f} TON" if floor else ""
+        model = f" ({html.escape(_model_name(g))})" if _model_name(g) else ""
+        rows.append(
+            f'<a href="https://t.me/nft/{g.slug}">{html.escape(g.title)}{model} #{g.num}</a>{price}')
+    if len(gifts) > 40:
+        rows.append(f"… і ще {len(gifts) - 40}")
+    lines.append("<blockquote expandable>" + "\n".join(rows) + "</blockquote>")
+    return "\n".join(lines)
+
+
 async def lookup(session: aiohttp.ClientSession, slug: str) -> str:
     try:
         async with session.get(f"https://t.me/nft/{slug}") as r:
@@ -123,6 +197,42 @@ async def nft_link(message: Message, slugs: list[str]):
                 parse_mode="HTML",
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
+
+
+def extract_username(message: Message) -> str | None:
+    m = PROFILE_MSG_RE.match(message.text or "")
+    return m[1] if m and m[1].lower() != "nft" else None
+
+
+@router.message(F.func(extract_username).as_("username"))
+async def profile_gifts(message: Message, username: str):
+    if not tg:
+        await message.answer("Для пошуку по профілю потрібна сесія (TG_SESSION).")
+        return
+    try:
+        user = await tg.get_entity(username)
+        if not isinstance(user, User):
+            await message.answer("Це не користувач.")
+            return
+        gifts = await public_gifts(user)
+    except Exception:
+        logging.exception("профіль %s", username)
+        await message.answer("❌ Не вдалося отримати профіль.")
+        return
+    if not gifts:
+        await message.answer("У цього користувача немає публічних NFT.")
+        return
+    floors = {}
+    for gift_id in list(dict.fromkeys(g.gift_id for g in gifts if getattr(g, "gift_id", None)))[:15]:
+        floors[gift_id] = await collection_floor(gift_id)
+        await asyncio.sleep(0.3)
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
+        rate = await ton_usd(s)
+    await message.answer(
+        format_portfolio(user, gifts, floors, rate),
+        parse_mode="HTML",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
 
 
 async def main():
