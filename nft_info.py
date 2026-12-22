@@ -66,14 +66,14 @@ def parse_page(page: str) -> dict | None:
 def format_reply(slug: str, data: dict) -> str:
     title, number = slug.rsplit("-", 1)
     lines = [f'🎁 <a href="https://t.me/nft/{slug}">{title} #{number}</a>']
-    if data["owner"]:
-        lines.append(f"👤 Власник: <b>{safe_name(data['owner'])}</b>")
-    else:
-        lines.append("👤 Власник: не вказаний")
-    if data["profile"]:
-        user = data["profile"].rsplit("/", 1)[1]
-        lines.append(f'🔗 Профіль: <a href="{data["profile"]}">@{user}</a>')
-    else:
+    profile = data["profile"]
+    owner = safe_name(data["owner"]) if data["owner"] else "не вказаний"
+    if profile:  # ім'я власника саме стає посиланням на профіль
+        owner = f'<a href="{profile}">{owner}</a>'
+    lines.append(f"👤 Власник: <b>{owner}</b>")
+    if profile and profile.startswith("https://"):
+        lines.append(f"🔗 Профіль: @{profile.rsplit('/', 1)[1]}")
+    elif not profile:
         lines.append("🔒 Публічного посилання на профіль немає")
     for key, value in data["fields"]:
         lines.append(f"• {html.escape(key)}: {html.escape(value)}")
@@ -92,7 +92,9 @@ async def api_profile(slug: str) -> str | None:
                 continue
             names = [user.username] + [u.username for u in user.usernames or [] if u.active]
             username = next((n for n in names if n), None)
-            return f"https://t.me/{username}" if username else None
+            if username:
+                return f"https://t.me/{username}"
+            return f"tg://user?id={owner_id}" if owner_id else None
     except Exception:
         logging.exception("API не відповів для %s", slug)
     return None
